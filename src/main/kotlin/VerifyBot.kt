@@ -2,6 +2,7 @@ package com.mcdiamondfire.verifybot
 
 import com.mcdiamondfire.verifybot.db.DATABASE
 import com.mcdiamondfire.verifybot.db.LinkedAccounts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +24,8 @@ import java.util.concurrent.TimeUnit
 
 val LOG = LoggerFactory.getLogger("VerifyBot")
 
+private val CODE_PATTERN = Regex("[A-Za-z0-9]{1,32}")
+
 fun main() {
 	val scope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineExceptionHandler { ctx, throwable ->
 		LOG.error("Exception thrown in coroutine: $ctx", throwable)
@@ -36,87 +39,125 @@ fun main() {
 
 	events.filterIsInstance<ButtonInteractionEvent>()
 		.filter { it.componentId == "open_verify_prompt" }
-		.onEach { event ->
-			LOG.info("Opened verify modal for ${event.user.asTag} ${event.user.id}")
-
-			event.replyModal(
-				Modal.create("verify_modal", "Enter Your Information")
-					.addActionRow(
-						TextInput.create("username", "Minecraft Username", TextInputStyle.SHORT)
-							.setMinLength(3)
-							.setMaxLength(16)
-							.build()
-					)
-					.addActionRow(
-						TextInput.create("secret_key", "Verification Code", TextInputStyle.SHORT)
-							.setPlaceholder("Type /verify on mcdiamondfire.com to get a code...")
-							.build()
-					)
-
-					.build()
-			).queue()
-		}
+		.onEach { event -> guard("verify button from ${event.user.id}") { openVerifyModal(event) } }
+		.restartOnFailure("Button")
 		.launchIn(scope)
-
-
 
 	events.filterIsInstance<ModalInteractionEvent>()
 		.filter { it.modalId == "verify_modal" }
-		.onEach { event ->
-			val username = event.values.find { it.id == "username" }!!.asString
-			val key = event.values.find { it.id == "secret_key" }!!.asString
-				.run { if (startsWith("#")) substring(1) else this } // Trim off leading #
-
-			LOG.info("Attempting to verify ${event.user.asTag} ${event.user.id} with ${username}/${key}...")
-
-			event.deferReply(true)
-
-			// Find the verified role
-			val verifiedRole = event.guild!!.getRoleById(Config.verifiedRole)
-				?: return@onEach event.reply("$ERR Internal error").setEphemeral(true).queue()
-
-			// Launch a transaction
-			suspendedTransactionAsync(db = DATABASE) {
-				val res = LinkedAccounts.select(LinkedAccounts.secretKey eq key).singleOrNull()
-
-				if (res == null) {
-					LOG.warn("User had no associated account.")
-
-					event.reply("$ERR There is no account associated with this code.")
-						.setEphemeral(true)
-						.queue()
-					return@suspendedTransactionAsync
-				}
-
-				val name = res[LinkedAccounts.playerName]
-				val uuid = res[LinkedAccounts.playerUuid]
-
-				if (name.equals(username, true)) {
-					LOG.info("Username and code matched! Verifying as $name/$uuid")
-
-					// Remove the key, set the Discord id
-					LinkedAccounts.update({ LinkedAccounts.playerUuid eq uuid }) {
-						it[secretKey] = null
-						it[discordId] = event.user.id
-					}
-
-					LOG.info("Database updated.")
-
-					event.reply("$OK Your account has been successfully verified!") // Reply
-						.setEphemeral(true)
-
-						.delay(5, TimeUnit.SECONDS)
-						.and(event.guild!!.addRoleToMember(event.user, verifiedRole)) // Add the role
-						.and(event.member!!.modifyNickname(name)) // Set their nickname
-
-						.queue()
-				} else {
-					LOG.warn("User entered correct code, but incorrect username.")
-					event.reply("$ERR Your username did not match that associated with the code.")
-						.setEphemeral(true)
-						.queue()
-				}
-			}.await()
-		}
+		.onEach { event -> guard("verify modal from ${event.user.id}") { handleVerifySubmission(event) } }
+		.restartOnFailure("Modal")
 		.launchIn(scope)
+}
+
+private fun openVerifyModal(event: ButtonInteractionEvent) {
+	LOG.info("Opened verify modal for ${event.user.asTag} ${event.user.id}")
+
+	event.replyModal(
+		Modal.create("verify_modal", "Enter Your Information")
+			.addActionRow(
+				TextInput.create("username", "Minecraft Username", TextInputStyle.SHORT)
+					.setMinLength(3)
+					.setMaxLength(16)
+					.build()
+			)
+			.addActionRow(
+				TextInput.create("secret_key", "Verification Code", TextInputStyle.SHORT)
+					.setPlaceholder("Type /verify on mcdiamondfire.com to get a code...")
+					.setMaxLength(20)
+					.build()
+			)
+
+			.build()
+	).queue()
+}
+
+private suspend fun handleVerifySubmission(event: ModalInteractionEvent) {
+	val username = event.values.find { it.id == "username" }?.asString?.trim().orEmpty()
+	val key = event.values.find { it.id == "secret_key" }?.asString?.trim().orEmpty()
+		.removePrefix("#") // Trim off leading #
+		.trim()
+
+	LOG.info("Attempting to verify ${event.user.asTag} ${event.user.id} with $username/$key...")
+
+	event.deferReply(true).queue()
+
+	if (!CODE_PATTERN.matches(key)) {
+		LOG.warn("Rejected malformed verification code (${key.length} chars).")
+		return event.respond("$ERR That doesn't look like a verification code. Type /verify on mcdiamondfire.com to get one.")
+	}
+
+	val verifiedRole = event.guild?.getRoleById(Config.verifiedRole) ?: return event.respond("$ERR Internal error")
+
+	val result = suspendedTransactionAsync(db = DATABASE) {
+		val res = LinkedAccounts.select(LinkedAccounts.secretKey eq key).singleOrNull()
+			?: return@suspendedTransactionAsync VerifyResult.NoAccount
+
+		val name = res[LinkedAccounts.playerName]
+		val uuid = res[LinkedAccounts.playerUuid]
+
+		if (!name.equals(username, true)) {
+			return@suspendedTransactionAsync VerifyResult.UsernameMismatch
+		}
+
+		// Remove the key, set the Discord id
+		LinkedAccounts.update({ LinkedAccounts.playerUuid eq uuid }) {
+			it[secretKey] = null
+			it[discordId] = event.user.id
+		}
+
+		VerifyResult.Verified(name, uuid.value)
+	}.await()
+
+	when (result) {
+		VerifyResult.NoAccount -> {
+			LOG.warn("User had no associated account.")
+			event.respond("$ERR There is no account associated with this code.")
+		}
+
+		VerifyResult.UsernameMismatch -> {
+			LOG.warn("User entered correct code, but incorrect username.")
+			event.respond("$ERR Your username did not match that associated with the code.")
+		}
+
+		is VerifyResult.Verified -> {
+			LOG.info("Username and code matched! Verifying as ${result.name}/${result.uuid}")
+			LOG.info("Database updated.")
+
+			event.hook.sendMessage("$OK Your account has been successfully verified!")
+				.setEphemeral(true)
+
+				.delay(5, TimeUnit.SECONDS)
+				.and(event.guild!!.addRoleToMember(event.user, verifiedRole)) // Add the role
+				.and(event.member!!.modifyNickname(result.name)) // Set their nickname
+
+				.queue(null) { LOG.error("Failed to apply role/nickname for ${event.user.id}", it) }
+		}
+	}
+}
+
+private sealed interface VerifyResult {
+	object NoAccount : VerifyResult
+	object UsernameMismatch : VerifyResult
+	data class Verified(val name: String, val uuid: String) : VerifyResult
+}
+
+private fun ModalInteractionEvent.respond(message: String) =
+	hook.sendMessage(message).setEphemeral(true).queue()
+
+private suspend fun guard(what: String, block: suspend () -> Unit) {
+	try {
+		block()
+	} catch (e: CancellationException) {
+		throw e
+	} catch (t: Throwable) {
+		LOG.error("Failed handling $what", t)
+	}
+}
+
+private fun <T> Flow<T>.restartOnFailure(name: String): Flow<T> = retry { cause ->
+	if (cause is CancellationException) return@retry false
+
+	LOG.error("$name listener died unexpectedly, restarting it", cause)
+	true
 }
