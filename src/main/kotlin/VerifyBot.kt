@@ -17,6 +17,8 @@ import net.dv8tion.jda.api.interactions.components.Modal
 import net.dv8tion.jda.api.interactions.components.text.TextInput
 import net.dv8tion.jda.api.interactions.components.text.TextInputStyle
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.neq
+import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.select
 import org.jetbrains.exposed.sql.transactions.experimental.suspendedTransactionAsync
 import org.jetbrains.exposed.sql.update
@@ -103,6 +105,11 @@ private suspend fun handleVerifySubmission(event: ModalInteractionEvent) {
 
 		if (!name.equals(username, true)) {
 			return@suspendedTransactionAsync VerifyResult.UsernameMismatch
+		}
+
+		// A Discord account links to one player, so drop any account it was linked to before
+		LinkedAccounts.update({ (LinkedAccounts.discordId eq event.user.id) and (LinkedAccounts.playerUuid neq uuid) }) {
+			it[discordId] = null
 		}
 
 		// Remove the key, set the Discord id
