@@ -30,7 +30,7 @@ dependencies {
         exclude(module = "opus-java")
     }
 
-    implementation("mysql", "mysql-connector-java", "8.0.30")
+    implementation("org.mariadb.jdbc", "mariadb-java-client", "2.7.15")
 
     implementation("com.akuleshov7", "ktoml-core", ktomlVersion)
     implementation("com.akuleshov7", "ktoml-file", ktomlVersion)
