@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
 import net.dv8tion.jda.api.JDABuilder
 import net.dv8tion.jda.api.events.GenericEvent
@@ -45,7 +46,11 @@ fun main() {
 
 	events.filterIsInstance<ModalInteractionEvent>()
 		.filter { it.modalId == "verify_modal" }
-		.onEach { event -> guard("verify modal from ${event.user.id}") { handleVerifySubmission(event) } }
+		.onEach { event ->
+			guard("verify modal from ${event.user.id}", { event.respond("$ERR Something went wrong, please try again later.") }) {
+				handleVerifySubmission(event)
+			}
+		}
 		.restartOnFailure("Modal")
 		.launchIn(scope)
 }
@@ -145,13 +150,15 @@ private sealed interface VerifyResult {
 private fun ModalInteractionEvent.respond(message: String) =
 	hook.sendMessage(message).setEphemeral(true).queue()
 
-private suspend fun guard(what: String, block: suspend () -> Unit) {
+private suspend fun guard(what: String, onFailure: () -> Unit = {}, block: suspend () -> Unit) {
 	try {
-		block()
+		// Own scope, so a failed transaction cancels only this event and not the listener
+		coroutineScope { block() }
 	} catch (e: CancellationException) {
 		throw e
 	} catch (t: Throwable) {
 		LOG.error("Failed handling $what", t)
+		onFailure()
 	}
 }
 
